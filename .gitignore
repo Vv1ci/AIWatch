@@ -1,0 +1,17 @@
+/build/
+/work/
+*.app/
+*.dmg
+*.zip
+*.log
+*.yaml
+*.yml
+.env*
+.DS_Store
+__pycache__/
+*.pyc
+*.local.*
+*.mobileprovision
+*.p12
+*.key
+*.pem
