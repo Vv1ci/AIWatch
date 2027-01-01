@@ -386,13 +386,10 @@ class Guard: NSObject, NSApplicationDelegate, NSMenuDelegate {
     if manualOffline { block("手动离线") } else { retry() }
   }
   private func runGate(_ block: Bool, _ ids: [Int32]) -> Bool {
-    guard let file = Bundle.main.path(forResource: "gate", ofType: "py") else { return false }
     if block && (tunnelDevice() == nil || routeDevice("1.1.1.1") != tunnelDevice()) { return false }
-    let result = readCommand(
-      "/usr/bin/python3", ["-I", "-B", file, block ? "block" : "open"] + ids.map { String($0) }
-    ).trimmingCharacters(in: .whitespacesAndNewlines)
+    do { try Clash().apply(block: block, ids: ids) } catch { return false }
     if block, let dev = tunnelDevice(), ipv6Issue(dev) != nil { return false }
-    return block ? result == "blocked" : (result == "open" || result == "plain")
+    return true
   }
   func syncProcesses() {
     let current = processes()
@@ -614,7 +611,7 @@ class Guard: NSObject, NSApplicationDelegate, NSMenuDelegate {
   let repairItem = NSMenuItem()
   private var repairing = false
   @objc func repairHotspot() {
-    guard !repairing, let file = Bundle.main.path(forResource: "retun", ofType: "py") else {
+    guard !repairing else {
       return
     }
     let a = NSAlert()
@@ -627,11 +624,11 @@ class Guard: NSObject, NSApplicationDelegate, NSMenuDelegate {
     repairing = true
     block("正在重新加载 Clash")
     gateQueue.async {
-      let value = readCommand("/usr/bin/python3", ["-I", "-B", file])
+      let success = (try? Clash().install(repair: true)) != nil
       DispatchQueue.main.async {
         self.repairing = false
         self.retry()
-        if value.isEmpty || value.hasPrefix("None") {
+        if !success {
           let msg = NSAlert()
           msg.messageText = "未确认 Clash 接管 IPv6"
           msg.informativeText = "请查看 AIWatch 最新检测结果。若仍显示公网 IPv6 绕行，客户端将保持暂停。"
@@ -727,6 +724,15 @@ if CommandLine.arguments.contains("--audit") {
     precondition(zoneIssue([("Claude", "未设置 TZ")], z) != nil)
   }
   precondition(zoneIssue([("Gemini", "Asia/Singapore")], "Asia/Tokyo") != nil)
+  let ctl = Clash(userHome: "/Example Home")
+  precondition(ctl.matches("/Applications/Claude.app/Contents/MacOS/Claude"))
+  precondition(ctl.matches("/Example Home/Applications/Gemini.app/Contents/MacOS/Gemini"))
+  precondition(!ctl.matches("/Applications/ClaudeBeta.app/Contents/MacOS/Claude"))
+  precondition(!ctl.matches("/Applications/Browser.app/Contents/MacOS/Browser"))
+  precondition(!ctl.owns([]))
+  precondition((try? ctl.overlay("mode: direct")) == nil)
+  let sample = try! ctl.overlay("x: y\nmode: global\nrules:\n- MATCH,DIRECT")
+  precondition(sample.contains("MATCH,GLOBAL") && sample.contains("mode: rule"))
   print("Offline self-check passed")
   exit(0)
 }
@@ -735,6 +741,41 @@ let lockFD = open(
   0o600)
 if lockFD < 0 || flock(lockFD, LOCK_EX | LOCK_NB) != 0 { exit(0) }
 let app = NSApplication.shared
+if NSRunningApplication.runningApplications(withBundleIdentifier: "local.aiwatch.desktop").contains(
+  where: { $0.processIdentifier != getpid() && !$0.isTerminated })
+{
+  exit(0)
+}
+if !defaults.bool(forKey: "acceptedV1") {
+  let a = NSAlert()
+  a.messageText = "启用 AIWatch 前请确认"
+  a.informativeText =
+    "需要 Clash Verge Rev 服务模式、全局代理和 TUN。检测会访问 Cloudflare，临时修改 Clash 运行规则，并可能暂停 Gemini 和 Claude。请先保存工作，退出其他 AIWatch 版本。"
+  let picker = RegionPicker(agent.region, agent.cityIndex)
+  a.accessoryView = picker
+  a.addButton(withTitle: "检查并启用")
+  a.addButton(withTitle: "退出")
+  app.activate(ignoringOtherApps: true)
+  guard a.runModal() == .alertFirstButtonReturn else { exit(0) }
+  let ctl = Clash()
+  guard let c = try? ctl.api("configs"), ctl.supported(c), c["mode"] as? String == "global",
+    tunnel(), portOpen(), let src = try? String(contentsOf: ctl.configuration, encoding: .utf8),
+    (try? ctl.overlay(src)) != nil
+  else {
+    let alert = NSAlert()
+    alert.messageText = "Clash 配置不兼容，尚未启用保护"
+    alert.informativeText =
+      "请核对服务模式、全局模式、TUN、混合端口（\(settings.mixedPort)）和虚拟网卡地址（\(settings.tunIPv4)）。详见 README。"
+    alert.runModal()
+    exit(1)
+  }
+  agent.region = countries[picker.country.indexOfSelectedItem]
+  agent.cityIndex = picker.city.indexOfSelectedItem
+  defaults.set(agent.region, forKey: "region")
+  defaults.set(americanZones[agent.cityIndex], forKey: "usZone")
+  defaults.set(true, forKey: "acceptedV1")
+}
+
 app.setActivationPolicy(.accessory)
 app.delegate = agent
 app.run()
