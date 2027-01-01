@@ -8,10 +8,12 @@ struct Clash {
   let socket: String
   let configuration: URL
   let pattern: String
-  init(userHome: String = NSHomeDirectory()) {
-    socket = "/var/run/clash-verge-service/users/\(getuid())/verge-mihomo.sock"
-    configuration = URL(fileURLWithPath: userHome).appendingPathComponent(
-      "Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml")
+  init(userHome: String = NSHomeDirectory(), endpoint: Endpoint? = runtime.current?.endpoint) {
+    socket = endpoint?.socket ?? "/var/run/clash-verge-service/users/\(getuid())/verge-mihomo.sock"
+    configuration =
+      endpoint.map { URL(fileURLWithPath: $0.yaml) }
+      ?? URL(fileURLWithPath: userHome).appendingPathComponent(
+        "Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml")
     // Escape regex and YAML delimiters without embedding a build-machine path.
     let escaped = userHome.unicodeScalars.map { scalar -> String in
       if scalar.isASCII
@@ -81,14 +83,30 @@ struct Clash {
       && c["mixed-port"] as? Int == Int(settings.mixedPort)
   }
   func overlay(_ text: String) throws -> String {
-    guard text.contains("\nmode: global\n"), text.components(separatedBy: "\nrules:\n").count == 2,
-      !text.contains("\nfind-process-mode:")
+    var source = text.replacingOccurrences(of: "\r\n", with: "\n")
+    guard scalar("mode", source)?.lowercased() == "global",
+      let mode = source.range(of: "(?m)^mode:[^\n]*", options: .regularExpression)
     else { throw GateError.incompatible }
-    return text.replacingOccurrences(of: "\nmode: global\n", with: "\nmode: rule\n")
-      .replacingOccurrences(
-        of: "\nrules:\n",
-        with: "\nfind-process-mode: always\nrules:\n- 'PROCESS-PATH-REGEX," + pattern
-          + ",REJECT'\n- MATCH,GLOBAL\n")
+    source.replaceSubrange(mode, with: "mode: rule")
+    source = source.replacingOccurrences(
+      of: "(?m)^find-process-mode:[^\n]*\n", with: "", options: .regularExpression)
+    guard let key = source.range(of: "(?m)^rules:[ \t]*\n", options: .regularExpression) else {
+      throw GateError.incompatible
+    }
+    let tail = source[key.upperBound...]
+    guard
+      let line = tail.split(separator: "\n").first(where: {
+        !$0.trimmingCharacters(in: .whitespaces).hasPrefix("#")
+          && !$0.trimmingCharacters(in: .whitespaces).isEmpty
+      }),
+      line.trimmingCharacters(in: .whitespaces).hasPrefix("-")
+    else { throw GateError.incompatible }
+    let indent = String(line.prefix(while: { $0 == " " }))
+    source.replaceSubrange(
+      key,
+      with: "find-process-mode: always\nrules:\n" + indent + "- 'PROCESS-PATH-REGEX," + pattern
+        + ",REJECT'\n" + indent + "- MATCH,GLOBAL\n")
+    return source
   }
   func install(repair: Bool = false) throws {
     let c = try api("configs")

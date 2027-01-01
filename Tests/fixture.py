@@ -6,10 +6,10 @@ from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 root = Path(sys.argv[1])
-file = root / 'Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml'
+file = root / 'Library/Application Support/mihomo-party/work/default/config.yaml'
 file.parent.mkdir(parents=True)
-file.write_text('mixed-port: 7897\nmode: global\nrules:\n- MATCH,DIRECT\n')
-config = {'mode': 'global', 'tun': {'enable': True}, 'mixed-port': 7897}
+file.write_text(f'external-controller-unix: {root}/fixture.sock\nmixed-port: 19081\nmode: global\nfind-process-mode: strict\nrules:\n  - MATCH,DIRECT\n')
+config = {'mode': 'global', 'tun': {'enable': True, 'inet4-address': ['192.0.2.1/30']}, 'mixed-port': 19081}
 rules = []
 finished = False
 target = '00000000-0000-4000-8000-000000000001'

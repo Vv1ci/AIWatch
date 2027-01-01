@@ -7,7 +7,7 @@ struct Settings: Decodable {
   let tunIPv4: String
   let initialRegion: String
 }
-let settings: Settings = {
+let baseSettings: Settings = {
   guard let url = Bundle.main.url(forResource: "settings", withExtension: "json"),
     let data = try? Data(contentsOf: url),
     let value = try? JSONDecoder().decode(Settings.self, from: data),
@@ -19,6 +19,11 @@ let settings: Settings = {
   }
   return value
 }()
+var settings: Settings {
+  guard let current = runtime.current else { return baseSettings }
+  return Settings(
+    mixedPort: current.port, tunIPv4: current.address, initialRegion: baseSettings.initialRegion)
+}
 let apps = ["Gemini", "Claude"]
 let home = NSHomeDirectory()
 let defaults = UserDefaults.standard
@@ -51,7 +56,7 @@ func readCommand(_ file: String, _ args: [String]) -> String {
   p.waitUntilExit()
   return p.terminationStatus == 0 ? String(decoding: data, as: UTF8.self) : ""
 }
-func portOpen() -> Bool {
+func portOpen(_ port: UInt16 = settings.mixedPort) -> Bool {
   let fd = socket(AF_INET, SOCK_STREAM, 0)
   guard fd >= 0 else { return false }
   defer { close(fd) }
@@ -59,7 +64,7 @@ func portOpen() -> Bool {
   var addr = sockaddr_in()
   addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
   addr.sin_family = sa_family_t(AF_INET)
-  addr.sin_port = settings.mixedPort.bigEndian
+  addr.sin_port = port.bigEndian
   addr.sin_addr.s_addr = inet_addr("127.0.0.1")
   let r = withUnsafePointer(to: &addr) { ptr in
     ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
@@ -73,7 +78,7 @@ func portOpen() -> Bool {
   var len = socklen_t(4)
   return poll(&p, 1, 60) > 0 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0
 }
-func tunnelDevice() -> String? {
+func tunnelDevice(_ ip: String = settings.tunIPv4) -> String? {
   var head: UnsafeMutablePointer<ifaddrs>?
   guard getifaddrs(&head) == 0, head != nil else { return nil }
   defer { freeifaddrs(head) }
@@ -86,7 +91,7 @@ func tunnelDevice() -> String? {
     else { continue }
     var host = [CChar](repeating: 0, count: 64)
     if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, 64, nil, 0, NI_NUMERICHOST) == 0
-      && String(cString: host) == settings.tunIPv4
+      && String(cString: host) == ip
     {
       return String(cString: i.ifa_name)
     }
@@ -288,8 +293,13 @@ final class BadgeView: NSView {
   }
 }
 class Guard: NSObject, NSApplicationDelegate, NSMenuDelegate {
+  var detecting = false, detectAfter = Date.distantPast
+  var diagnostic: String?
+  let loginItem = NSMenuItem(), networkItem = NSMenuItem()
   let zoneItems = [NSMenuItem(), NSMenuItem()]
   func menuWillOpen(_ menu: NSMenu) {
+    updateLoginTitle()
+    networkItem.title = runtime.current?.summary ?? "尚未连接内核"
     repairItem.isHidden = repairing || !reason.contains("IPv6")
     let rows = clientZones()
     for (i, name) in apps.enumerated() {
@@ -386,6 +396,7 @@ class Guard: NSObject, NSApplicationDelegate, NSMenuDelegate {
     if manualOffline { block("手动离线") } else { retry() }
   }
   private func runGate(_ block: Bool, _ ids: [Int32]) -> Bool {
+    guard runtime.current != nil else { return false }
     if block && (tunnelDevice() == nil || routeDevice("1.1.1.1") != tunnelDevice()) { return false }
     do { try Clash().apply(block: block, ids: ids) } catch { return false }
     if block, let dev = tunnelDevice(), ipv6Issue(dev) != nil { return false }
@@ -487,9 +498,27 @@ class Guard: NSObject, NSApplicationDelegate, NSMenuDelegate {
       syncProcesses()
       return
     }
-    if !tunnel() || !portOpen() {
-      if ready || (busy && reason != "等待 Clash TUN 或 \(settings.mixedPort)") { block("虚拟网卡断开") }
-      reason = "等待 Clash TUN 或 \(settings.mixedPort)"
+    if runtime.current == nil || !tunnel() || !portOpen() {
+      if !detecting && Date() >= detectAfter {
+        detecting = true
+        let opt = Options.saved
+        DispatchQueue.global().async {
+          let result = Result { try discover(opt) }
+          DispatchQueue.main.async {
+            self.detecting = false
+            self.detectAfter = Date().addingTimeInterval(5)
+            guard opt == Options.saved else { return }
+            switch result {
+            case .success(let pair):
+              runtime.set(pair)
+              self.retry()
+            case .failure(let error): self.diagnostic = error.localizedDescription
+            }
+          }
+        }
+      }
+      if ready || busy { block("虚拟网卡断开") }
+      reason = diagnostic ?? "等待 Clash 与 TUN 自动识别"
       syncProcesses()
       return
     }
@@ -678,6 +707,7 @@ class Guard: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let details = NSMenu(title: "保护详情")
     let parent = menu.addItem(withTitle: "保护详情", action: nil, keyEquivalent: "")
     parent.submenu = details
+    details.addItem(networkItem)
     for row in zoneItems { details.addItem(row) }
     details.addItem(withTitle: "DNS / IPv6 路由检查已启用", action: nil, keyEquivalent: "")
     details.addItem(withTitle: "外部浏览器不受 AIWatch 单独保护", action: nil, keyEquivalent: "")
@@ -688,6 +718,12 @@ class Guard: NSObject, NSApplicationDelegate, NSMenuDelegate {
     recheck.target = self
     menu.addItem(.separator())
     refreshRegion()
+    add("连接与高级设置…", #selector(connectionSettings))
+    loginItem.target = self
+    loginItem.action = #selector(toggleLogin)
+    menu.addItem(loginItem)
+    add("检查更新…", #selector(checkUpdates))
+    menu.addItem(.separator())
     add("退出并解除保护", #selector(quit))
     let nc = NSWorkspace.shared.notificationCenter
     nc.addObserver(
@@ -705,7 +741,25 @@ class Guard: NSObject, NSApplicationDelegate, NSMenuDelegate {
   }
 }
 let agent = Guard()
+if CommandLine.arguments.contains("--check-release") {
+  do { print(try latestVersion()) } catch {
+    print(error.localizedDescription)
+    exit(2)
+  }
+  exit(0)
+}
+if CommandLine.arguments.contains("--detect") {
+  do {
+    print(try discover(Options()).summary)
+    exit(0)
+  } catch {
+    print(error.localizedDescription)
+    exit(2)
+  }
+}
 if CommandLine.arguments.contains("--probe") {
+  guard let connection = try? discover(Options.saved) else { exit(2) }
+  runtime.set(connection)
   let t = Date()
   let r = inspect(agent.region, agent.strict, agent.clientZone) ?? check()
   print(
@@ -713,6 +767,7 @@ if CommandLine.arguments.contains("--probe") {
   exit(0)
 }
 if CommandLine.arguments.contains("--audit") {
+  precondition(versionParts("v0.2.0") == [0, 2, 0] && versionParts("v1.2.3-beta") == nil)
   let table = "Destination Gateway Flags Netif\ndefault fe80::1 UGcg en0\n"
   precondition(assessIPv6("utun7", ["en0"], table) != nil)
   precondition(assessIPv6("utun7", ["utun7"], table + "2000::/3 link U utun7") == nil)
@@ -746,36 +801,13 @@ if NSRunningApplication.runningApplications(withBundleIdentifier: "local.aiwatch
 {
   exit(0)
 }
-if !defaults.bool(forKey: "acceptedV1") {
-  let a = NSAlert()
-  a.messageText = "启用 AIWatch 前请确认"
-  a.informativeText =
-    "需要 Clash Verge Rev 服务模式、全局代理和 TUN。检测会访问 Cloudflare，临时修改 Clash 运行规则，并可能暂停 Gemini 和 Claude。请先保存工作，退出其他 AIWatch 版本。"
-  let picker = RegionPicker(agent.region, agent.cityIndex)
-  a.accessoryView = picker
-  a.addButton(withTitle: "检查并启用")
-  a.addButton(withTitle: "退出")
-  app.activate(ignoringOtherApps: true)
-  guard a.runModal() == .alertFirstButtonReturn else { exit(0) }
-  let ctl = Clash()
-  guard let c = try? ctl.api("configs"), ctl.supported(c), c["mode"] as? String == "global",
-    tunnel(), portOpen(), let src = try? String(contentsOf: ctl.configuration, encoding: .utf8),
-    (try? ctl.overlay(src)) != nil
-  else {
-    let alert = NSAlert()
-    alert.messageText = "Clash 配置不兼容，尚未启用保护"
-    alert.informativeText =
-      "请核对服务模式、全局模式、TUN、混合端口（\(settings.mixedPort)）和虚拟网卡地址（\(settings.tunIPv4)）。详见 README。"
-    alert.runModal()
-    exit(1)
+if !defaults.bool(forKey: "acceptedV2") {
+  guard agent.configure(first: true) else { exit(0) }
+} else {
+  do { runtime.set(try discover(Options.saved)) } catch {
+    agent.diagnostic = error.localizedDescription
   }
-  agent.region = countries[picker.country.indexOfSelectedItem]
-  agent.cityIndex = picker.city.indexOfSelectedItem
-  defaults.set(agent.region, forKey: "region")
-  defaults.set(americanZones[agent.cityIndex], forKey: "usZone")
-  defaults.set(true, forKey: "acceptedV1")
 }
-
 app.setActivationPolicy(.accessory)
 app.delegate = agent
 app.run()
